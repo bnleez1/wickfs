@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QMetaObject>
 #include <QPair>
 #include <QProcess>
 #include <QStandardPaths>
@@ -499,10 +500,36 @@ void FuseMount::invalidatePath(const QString &relPath) {
     fuse_invalidate_path(m_fuse, absPath.constData());
 }
 
+bool FuseMount::isMountHealthy() const {
+    if (!m_mounted.load())
+        return false;
+    if (m_kernelFuse.load())
+        return isExternalFuseMounted(m_mountPoint);
+    return true;
+}
+
 bool FuseMount::mount(const QString &mountPoint, QString *errorOut) {
     std::lock_guard<std::mutex> lock(m_lifecycleMutex);
-    if (m_mounted.load())
-        return true;
+    if (m_mounted.load()) {
+        if (!m_kernelFuse.load() || isExternalFuseMounted(mountPoint))
+            return true;
+        // Kernel FUSE mount vanished externally; clear stale handle before remounting.
+        m_mounted.store(false);
+        m_kernelFuse.store(false);
+        m_ownsFuse.store(false);
+    }
+
+    // Reap any previously exited FUSE thread/handle before starting a new mount.
+    if (m_thread.joinable()) {
+        if (m_fuse)
+            fuse_exit(m_fuse);
+        m_thread.join();
+    }
+    if (m_fuse) {
+        std::lock_guard<std::mutex> ptrLock(m_fusePtrMutex);
+        fuse_destroy(m_fuse);
+        m_fuse = nullptr;
+    }
 
     QDir().mkpath(mountPoint);
     m_mountPoint = mountPoint;
@@ -512,9 +539,10 @@ bool FuseMount::mount(const QString &mountPoint, QString *errorOut) {
                              && qEnvironmentVariableIsEmpty("WICKFS_DISABLE_FUSE");
 
     // If wickfs daemon already holds an active kernel FUSE mount at ~/Drive,
-    // attach cleanly instead of yanking it out from under open file managers.
+    // attach cleanly (even for offscreen CLI commands) instead of yanking it
+    // out from under open file managers or unmounting the daemon's live mount.
     // The daemon itself sets WICKFS_OWNER_FUSE so it always cleans stale mounts and owns FUSE.
-    if (fuseAllowed && qEnvironmentVariableIsEmpty("WICKFS_OWNER_FUSE") && isExternalFuseMounted(mountPoint)) {
+    if (qEnvironmentVariableIsEmpty("WICKFS_OWNER_FUSE") && isExternalFuseMounted(mountPoint)) {
         m_mounted.store(true);
         m_kernelFuse.store(true);
         m_ownsFuse.store(false);
@@ -526,7 +554,9 @@ bool FuseMount::mount(const QString &mountPoint, QString *errorOut) {
     const bool hasDevFuse = QFileInfo::exists("/dev/fuse");
     const QString fusermountBin = QStandardPaths::findExecutable("fusermount3");
 
-    if (hasDevFuse && !fusermountBin.isEmpty()) {
+    // Only attempt kernel FUSE cleanup/mount when FUSE is allowed (never in
+    // offscreen CLI invocations or tests, which would otherwise unmount a live daemon).
+    if (fuseAllowed && hasDevFuse && !fusermountBin.isEmpty()) {
         // Clean up any stale mount at the target directory before mounting.
         QProcess cleanup;
         cleanup.setStandardErrorFile(QProcess::nullDevice());
@@ -534,44 +564,50 @@ bool FuseMount::mount(const QString &mountPoint, QString *errorOut) {
         cleanup.start(fusermountBin, {"-u", "-z", mountPoint});
         cleanup.waitForFinished(1500);
 
-        // Only attempt kernel FUSE mount when not running offscreen in a test harness.
-        if (fuseAllowed) {
-            char arg0[] = "wickfs";
-            char arg1[] = "-o";
-            char arg2[] = "fsname=wickfs,subtype=wickfs,default_permissions";
-            char *argv[] = {arg0, arg1, arg2, nullptr};
-            struct fuse_args args = FUSE_ARGS_INIT(3, argv);
+        char arg0[] = "wickfs";
+        char arg1[] = "-o";
+        char arg2[] = "fsname=wickfs,subtype=wickfs,default_permissions";
+        char *argv[] = {arg0, arg1, arg2, nullptr};
+        struct fuse_args args = FUSE_ARGS_INIT(3, argv);
 
-            m_fuse = fuse_new(&args, &s_ops, sizeof(s_ops), this);
-            fuse_opt_free_args(&args);
+        m_fuse = fuse_new(&args, &s_ops, sizeof(s_ops), this);
+        fuse_opt_free_args(&args);
 
-            if (!m_fuse) {
-                qWarning("wickfs: fuse_new failed for %s", mountPoint.toUtf8().constData());
-            } else {
-                const int rc = fuse_mount(m_fuse, mountPoint.toUtf8().constData());
-                if (rc == 0) {
-                    m_mounted.store(true);
-                    m_kernelFuse.store(true);
-                    m_ownsFuse.store(true);
-                    m_lastError.clear();
-                    m_thread = std::thread([this]() {
-                        struct fuse_loop_config *loopCfg = fuse_loop_cfg_create();
-                        if (loopCfg) {
-                            fuse_loop_cfg_set_max_threads(loopCfg, 8);
-                            fuse_loop_cfg_set_idle_threads(loopCfg, 2);
-                            fuse_loop_mt(m_fuse, loopCfg);
-                            fuse_loop_cfg_destroy(loopCfg);
-                        } else {
-                            fuse_loop(m_fuse);
-                        }
-                    });
-                    emit stateChanged();
-                    return true;
-                }
-                qWarning("wickfs: fuse_mount(%s) failed with rc=%d errno=%d", mountPoint.toUtf8().constData(), rc, errno);
-                fuse_destroy(m_fuse);
-                m_fuse = nullptr;
+        if (!m_fuse) {
+            qWarning("wickfs: fuse_new failed for %s", mountPoint.toUtf8().constData());
+        } else {
+            const int rc = fuse_mount(m_fuse, mountPoint.toUtf8().constData());
+            if (rc == 0) {
+                m_unmounting.store(false);
+                m_mounted.store(true);
+                m_kernelFuse.store(true);
+                m_ownsFuse.store(true);
+                m_lastError.clear();
+                m_thread = std::thread([this]() {
+                    struct fuse_loop_config *loopCfg = fuse_loop_cfg_create();
+                    if (loopCfg) {
+                        fuse_loop_cfg_set_max_threads(loopCfg, 8);
+                        fuse_loop_cfg_set_idle_threads(loopCfg, 2);
+                        fuse_loop_mt(m_fuse, loopCfg);
+                        fuse_loop_cfg_destroy(loopCfg);
+                    } else {
+                        fuse_loop(m_fuse);
+                    }
+                    if (!m_unmounting.load()) {
+                        m_mounted.store(false);
+                        m_kernelFuse.store(false);
+                        m_ownsFuse.store(false);
+                        QMetaObject::invokeMethod(this, [this]() {
+                            emit stateChanged();
+                        }, Qt::QueuedConnection);
+                    }
+                });
+                emit stateChanged();
+                return true;
             }
+            qWarning("wickfs: fuse_mount(%s) failed with rc=%d errno=%d", mountPoint.toUtf8().constData(), rc, errno);
+            fuse_destroy(m_fuse);
+            m_fuse = nullptr;
         }
     }
 
@@ -596,11 +632,14 @@ bool FuseMount::mount(const QString &mountPoint, QString *errorOut) {
 
 void FuseMount::unmount() {
     std::lock_guard<std::mutex> lock(m_lifecycleMutex);
-    if (!m_mounted.load())
-        return;
-
+    const bool wasMounted = m_mounted.load();
     const bool owns = m_ownsFuse.load();
     const bool kernel = m_kernelFuse.load();
+
+    if (!wasMounted && !m_fuse && !m_thread.joinable())
+        return;
+
+    m_unmounting.store(true);
     m_kernelFuse.store(false);
     m_ownsFuse.store(false);
 
@@ -615,10 +654,20 @@ void FuseMount::unmount() {
         std::lock_guard<std::mutex> ptrLock(m_fusePtrMutex);
         fuse_destroy(m_fuse);
         m_fuse = nullptr;
-    } else if (m_thread.joinable()) {
-        m_thread.join();
+    } else {
+        if (m_fuse)
+            fuse_exit(m_fuse);
+        if (m_thread.joinable())
+            m_thread.join();
+        if (m_fuse) {
+            std::lock_guard<std::mutex> ptrLock(m_fusePtrMutex);
+            fuse_destroy(m_fuse);
+            m_fuse = nullptr;
+        }
     }
 
     m_mounted.store(false);
-    emit stateChanged();
+    m_unmounting.store(false);
+    if (wasMounted)
+        emit stateChanged();
 }

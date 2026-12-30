@@ -619,6 +619,19 @@ int runCli(int argc, char *argv[]) {
             return 0;
         }
 
+        // Watchdog: verify ~/Drive stays FUSE-mounted and auto-remount if lost
+        QTimer mountWatchTimer;
+        mountWatchTimer.setInterval(10 * 1000);
+        QObject::connect(&mountWatchTimer, &QTimer::timeout, &backend, [&backend]() {
+            if (!backend.mounted()) {
+                std::fprintf(stderr, "wickfs daemon: mount missing at %s, remounting...\n",
+                             backend.mountPoint().toUtf8().constData());
+                std::fflush(stderr);
+                backend.mountDrive();
+            }
+        });
+        mountWatchTimer.start();
+
         // Periodic fallback root sync every 5 minutes (Drive changes poll runs every 30s)
         QTimer syncTimer;
         syncTimer.setInterval(5 * 60 * 1000);

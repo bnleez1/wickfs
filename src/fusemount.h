@@ -29,6 +29,7 @@ public:
     void unmount();
 
     bool isMounted() const { return m_mounted.load(); }
+    bool isMountHealthy() const;
     bool isKernelFuse() const { return m_kernelFuse.load(); }
     bool ownsFuse() const { return m_ownsFuse.load(); }
     QString mountPoint() const { return m_mountPoint; }
@@ -62,6 +63,7 @@ private:
     std::atomic<bool> m_mounted{false};
     std::atomic<bool> m_kernelFuse{false};
     std::atomic<bool> m_ownsFuse{false};
+    std::atomic<bool> m_unmounting{false};
     mutable std::mutex m_lifecycleMutex;
     mutable std::mutex m_fusePtrMutex;
 };

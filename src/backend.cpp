@@ -981,7 +981,7 @@ QStringList Backend::folders() const {
 }
 
 bool Backend::mounted() const {
-    return m_fuseMount && m_fuseMount->isMounted();
+    return m_fuseMount && m_fuseMount->isMountHealthy();
 }
 
 bool Backend::kernelFuseActive() const {
