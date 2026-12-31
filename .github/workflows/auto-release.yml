@@ -1,0 +1,76 @@
+name: Auto Release
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create updated release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_NAME: "WickFS"
+          INITIAL_TAG: "v0.1.0"
+        run: |
+          set -euo pipefail
+
+          git fetch --tags --quiet
+
+          if git tag --points-at HEAD | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "HEAD is already tagged with a release tag; skipping."
+            exit 0
+          fi
+
+          PREV_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | awk 'NR==1{print}' || true)"
+
+          if [[ -z "$PREV_TAG" ]]; then
+            NEXT_TAG="$INITIAL_TAG"
+          else
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${PREV_TAG#v}"
+            NEXT_TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          fi
+
+          while git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null; do
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${NEXT_TAG#v}"
+            NEXT_TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          done
+
+          if [[ -n "$PREV_TAG" ]]; then
+            CHANGES="$(git log -n 50 --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD")"
+            CHANGELOG_LINE=$'\n\n**Full Changelog**: '"https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${NEXT_TAG}"
+          else
+            CHANGES="$(git log -n 50 --pretty=format:'- %s (%h)' HEAD)"
+            CHANGELOG_LINE=""
+          fi
+
+          if [[ -z "$CHANGES" ]]; then
+            CHANGES="$(git log -n 1 --pretty=format:'- %s (%h)' HEAD)"
+          fi
+
+          NOTES="$(printf "## What's Changed\n\n%s%s\n" "$CHANGES" "$CHANGELOG_LINE")"
+
+          gh release create "$NEXT_TAG" \
+            --target "${GITHUB_SHA}" \
+            --title "${APP_NAME} ${NEXT_TAG}" \
+            --notes "$NOTES" \
+            --latest
+
+          echo "Published release ${NEXT_TAG} for ${GITHUB_SHA}"
